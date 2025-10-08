@@ -1,0 +1,158 @@
+# save as simulate_ecef_coriolis.py
+import math
+import csv
+import numpy as np
+from geographiclib.geodesic import Geodesic
+from pyproj import CRS, Transformer
+
+# ---- Konstanten ----
+MU = 3.986004418e14         # m^3/s^2, Erd-Standardgravitationsparameter
+OMEGA = np.array([0.0, 0.0, 7.2921150e-5])  # rad/s (Erddrehung)
+R_EQUATOR = 6378137.0       # m (ellipsoid)
+R_MEAN = 6371000.0          # m (mittlerer Erdradius approx)
+
+# Atmosphärenparameter (sehr grobe Näherung)
+RHO0 = 1.225  # kg/m^3 at sea level
+SCALE_HEIGHT = 8500.0  # m
+
+# Flugzeug / Punktmasse Parameter (einfache Beispielwerte)
+MASS = 5.0     # kg (UAV)
+CD = 1.0       # Schätzwert
+AREA = 0.3     # m^2 Referenzfläche
+
+# ---- Start / Ziel (Beispiele) ----
+start = (49.0069, 8.4037, 120.0)   # Karlsruhe (lat, lon, h)
+goal  = (48.0,    7.8421,  200.0)  # Freiburg (lat, lon, h)
+
+# Wahl des Referenzrahmens: 'WGS84' oder 'ITRF89'
+FRAME = 'ITRF89'   # <-- hier ändern, falls du WGS84 willst
+
+# ---- CRS / Transformer konfigurieren ----
+# Für WGS84 geodetic 3D: EPSG:4979 -> geocentric EPSG:4978
+# Für ITRF89: geodetic EPSG:8989 (2D), geocentric EPSG:4911 (ECEF ITRF89)
+if FRAME.upper() == 'ITRF89':
+    crs_geodetic = CRS.from_epsg(8989)   # ITRF89 (geodetic 2D)
+    crs_ecef     = CRS.from_epsg(4911)   # ITRF89 (geocentric / ECEF)
+else:
+    crs_geodetic = CRS.from_epsg(4979)   # WGS84 3D
+    crs_ecef     = CRS.from_epsg(4978)   # WGS84 geocentric
+
+to_ecef_transformer = Transformer.from_crs(crs_geodetic, crs_ecef, always_xy=True)
+to_geod_transformer  = Transformer.from_crs(crs_ecef, crs_geodetic, always_xy=True)
+
+# ---- Hilfsfunktionen ----
+def latlonh_to_ecef(lat, lon, h):
+    # Transformer: expects (lon, lat, h)
+    x, y, z = to_ecef_transformer.transform(lon, lat, h)
+    return np.array([x, y, z], dtype=float)
+
+def ecef_to_latlonh(r):
+    lon, lat, h = to_geod_transformer.transform(r[0], r[1], r[2])
+    return float(lat), float(lon), float(h)
+
+def ned_basis_ecef(lat_deg, lon_deg):
+    lat = math.radians(lat_deg); lon = math.radians(lon_deg)
+    # N, E, D as ECEF vectors
+    n = np.array([-math.sin(lat)*math.cos(lon), -math.sin(lat)*math.sin(lon), math.cos(lat)])
+    e = np.array([-math.sin(lon), math.cos(lon), 0.0])
+    d = -np.array([math.cos(lat)*math.cos(lon), math.cos(lat)*math.sin(lon), math.sin(lat)])
+    return n, e, d
+
+def gravity_accel(r):
+    normr = np.linalg.norm(r)
+    return -MU * r / (normr**3)
+
+def air_density_from_alt(h):
+    # sehr einfache Exponential-Approximation
+    if h < -1000: h = -1000
+    return RHO0 * math.exp(-h / SCALE_HEIGHT)
+
+def drag_accel(v, r):
+    # einfache Luftwiderstandsabschätzung: a_drag = - 0.5 rho cd A v^2 / m * v_hat
+    lat, lon, h = ecef_to_latlonh(r)
+    rho = air_density_from_alt(h)
+    speed = np.linalg.norm(v)
+    if speed < 0.1:
+        return np.zeros(3)
+    v_hat = v / speed
+    Fd = 0.5 * rho * CD * AREA * speed**2
+    return - (Fd / MASS) * v_hat
+
+def coriolis_accel(v):
+    return -2.0 * np.cross(OMEGA, v)
+
+def centrifugal_accel(r):
+    return -np.cross(OMEGA, np.cross(OMEGA, r))
+
+# ---- Integrator (RK4 für System: dr/dt = v, dv/dt = a(r,v)) ----
+def deriv(state):
+    r = state[0:3]
+    v = state[3:6]
+    a_grav = gravity_accel(r)
+    a_cor  = coriolis_accel(v)
+    a_cent = centrifugal_accel(r)
+    a_drag = drag_accel(v, r)
+    a_total = a_grav + a_cor + a_cent + a_drag
+    return np.hstack((v, a_total))
+
+def rk4_step(state, dt):
+    k1 = deriv(state)
+    k2 = deriv(state + 0.5*dt*k1)
+    k3 = deriv(state + 0.5*dt*k2)
+    k4 = deriv(state + dt*k3)
+    return state + (dt/6.0)*(k1 + 2*k2 + 2*k3 + k4)
+
+# ---- Initialisierung ----
+# Initiale ECEF-Positionen
+r0 = latlonh_to_ecef(start[0], start[1], start[2])
+r_goal = latlonh_to_ecef(goal[0], goal[1], goal[2])
+
+# Initialgeschwindigkeit entlang der geodätischen Strecke (Großkreis)
+g = Geodesic.WGS84
+inv = g.Inverse(start[0], start[1], goal[0], goal[1])
+azi1 = inv['azi1']   # initialer Kurs [deg]
+distance = inv['s12']  # m
+
+speed = 25.0  # m/s (Beispiel)
+n,e,d = ned_basis_ecef(start[0], start[1])
+azi_rad = math.radians(azi1)
+# Vektor (East, North) -> ECEF
+v_ecef = speed * (math.cos(azi_rad) * n + math.sin(azi_rad) * e)
+
+# Anfangszustand
+state = np.hstack((r0, v_ecef))
+
+# ---- Integration & Export ----
+dt = 0.5  # s
+total_time = (distance / speed) * 1.2  # 20% margin
+steps = int(math.ceil(total_time / dt))
+
+csv_rows = []
+ecef_rows = []
+
+t = 0.0
+for i in range(steps+1):
+    # Daten speichern (lat, lon, h, t, speed)
+    lat, lon, h = ecef_to_latlonh(state[0:3])
+    speed_now = np.linalg.norm(state[3:6])
+    csv_rows.append((t, lat, lon, h, speed_now))
+    ecef_rows.append((t, float(state[0]), float(state[1]), float(state[2]),
+                      float(state[3]), float(state[4]), float(state[5])))
+
+    # Integrationsschritt
+    state = rk4_step(state, dt)
+    t += dt
+
+# Schreibe CSV (geodätisch)
+with open('waypoints_geod.csv', 'w', newline='') as f:
+    w = csv.writer(f)
+    w.writerow(['t_s','lat_deg','lon_deg','h_m','speed_m_s'])
+    w.writerows(csv_rows)
+
+# Schreibe CSV (ECEF)
+with open('waypoints_ecef.csv', 'w', newline='') as f:
+    w = csv.writer(f)
+    w.writerow(['t_s','x_m','y_m','z_m','vx_m_s','vy_m_s','vz_m_s'])
+    w.writerows(ecef_rows)
+
+print("Fertig: waypoints_geod.csv und waypoints_ecef.csv erzeugt.")
